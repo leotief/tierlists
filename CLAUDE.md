@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Tier list maker. Vite + React 19 + TypeScript, a purely static site with no server: providers run in the browser and call their sources directly (CORS). Books come first. The goal is a public, multi-category site (movies, games later), so the provider layer must stay generic. README.md has the full feature list and architecture.
+Tier list maker. Vite + React 19 + TypeScript, a purely static site with no server: providers run in the browser and call their sources directly (CORS). Books come first. The goal is a public, multi-category site (movies, games later), so the provider layer must stay generic. README.md is a short guide for people using the site. Keep it user-facing, with no dev or architecture details.
 
 ## Commands
 

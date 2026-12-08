@@ -28,6 +28,7 @@ function SortableItem({ id, doc, container, ghost, onOpen, onRemove }: SortableI
       settings={doc.settings}
       dragging={isDragging || ghost}
       style={{ transform: CSS.Translate.toString(transform), transition }}
+      title={item.source?.altRef ? `${item.title}\nClick to change the cover or remove it` : `${item.title}\nClick to remove it`}
       onClick={() => onOpen(id)}
       onRemove={() => onRemove(id)}
       {...attributes}

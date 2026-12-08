@@ -37,6 +37,7 @@ function ResultCard({ result, added, onOpen, bare }: { result: SearchResult; add
       <div
         ref={setNodeRef}
         className="result-cover"
+        title={onOpen ? `${result.title}\nClick for details, drag onto a tier to add` : undefined}
         onClick={onOpen}
         {...listeners}
         {...attributes}
