@@ -7,13 +7,13 @@ export const PRESET_COLORS = [
 ];
 
 const DEFAULT_TIERS: [string, string][] = [
-  ['Favorites – Will Reread', '#ff7f7f'],
-  ['Favorites', '#ffbf7f'],
-  ['Great', '#ffdf7f'],
-  ['Liked It', '#ffff7f'],
-  ['Okay', '#bfff7f'],
-  ['Bad', '#7fbfff'],
-  ['Dropped It', '#bf7fff'],
+  ['S', '#ff7f7f'],
+  ['A', '#ffbf7f'],
+  ['B', '#ffdf7f'],
+  ['C', '#ffff7f'],
+  ['D', '#bfff7f'],
+  ['E', '#7fff7f'],
+  ['F', '#7fffff'],
 ];
 
 export const DEFAULT_SETTINGS: DisplaySettings = {
