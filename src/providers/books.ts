@@ -13,6 +13,9 @@
 //   archive.org) or a movie/TV tie-in, the first clean, reasonably sharp
 //   English edition cover is used instead. Search and genre lists always show
 //   Open Library covers.
+// - Languages: English books, plus books only published in German (German
+//   title and cover). Books with English editions show in English, also when
+//   searched by their German title ("Tintenherz", "Die Tribute von Panem").
 // - Other covers (at most 5): Apple Books' cover (one Apple query per click;
 //   Apple allows ~20 requests per minute per visitor), the cover shown, then
 //   the best other English edition covers.
@@ -20,6 +23,7 @@
 //   name one, then the author's most-read other books.
 
 import type { CoverOption, Provider, RelatedGroup, SearchPage, SearchResult } from './types.ts';
+import { CHECK_WIDTH, cleanPixels, coverFlaws, coverImageUrl, type CoverFlaws } from './coverCheck.ts';
 import { authorKey, fetchJson, imageInfo, mapLimit, norm, timed, titleKey, tokens, TTLCache } from './util.ts';
 
 const MAX_RESULTS = 16;
@@ -66,8 +70,9 @@ export function displayTitle(t: string): string {
   return coreTitle(t).replace(/:\s*a novel$/i, '').replace(/[\s:,]+$/, '');
 }
 
-export function foreignOk(title: string, q: string): boolean {
-  if (NON_ASCII_LETTER.test(title) && !NON_ASCII_LETTER.test(q)) return false;
+export function foreignOk(title: string, q: string, german = false): boolean {
+  // A work with German editions may carry its German original title ("Die Känguru-Chroniken"): umlauts and ß are fine there.
+  if (NON_ASCII_LETTER.test(german ? title.replace(/[äöüÄÖÜß]/g, '') : title) && !NON_ASCII_LETTER.test(q)) return false;
   if (FOREIGN_WORDS.test(title) && !FOREIGN_WORDS.test(q)) return false;
   return true;
 }
@@ -103,6 +108,16 @@ interface EditionDoc {
   cover_i?: number;
 }
 
+/**
+ * Books are listed if they are published in English, or only in German
+ * (every language tag is German): those keep their German title and cover.
+ * Books with English editions are shown in English, whatever language the query names them in.
+ */
+export const germanOnly = (langs: string[] | undefined) => !!langs?.length && langs.every((l) => l === 'ger');
+/** The language a book is shown in, from its editions' tags: German if it is only published in German. */
+export const bookLanguage = (eds: OLEdition[]): 'eng' | 'ger' =>
+  germanOnly(eds.flatMap((e) => (e.languages ?? []).map((l) => l.key.replace('/languages/', '')))) ? 'ger' : 'eng';
+
 const OL_FIELDS =
   'key,title,author_name,author_key,cover_i,edition_count,language,first_publish_year,readinglog_count,editions,editions.title,editions.subtitle,editions.edition_name,editions.language,editions.cover_i';
 
@@ -114,11 +129,12 @@ const olCover = (id: number, size: 'M' | 'L' = 'L') => `https://covers.openlibra
 
 /**
  * The cover openlibrary.org shows in its search results: the matched edition's
- * cover (if that edition is English or untagged), else the work's cover.
+ * cover (if that edition is in the book's language or untagged), else the work's cover.
  */
 function docCover(d: OLDoc): { id?: number; suspect: boolean; alt?: number } {
   const e = d.editions?.docs?.[0];
-  const eOk = e?.cover_i && e.cover_i > 0 && (!e.language?.length || e.language.includes('eng'));
+  const lang = germanOnly(d.language) ? 'ger' : 'eng';
+  const eOk = e?.cover_i && e.cover_i > 0 && (!e.language?.length || e.language.includes(lang));
   const work = d.cover_i && d.cover_i > 0 ? d.cover_i : undefined;
   if (eOk) return { id: e.cover_i, suspect: isTieIn(e), alt: work !== e.cover_i ? work : undefined };
   return { id: work, suspect: true };
@@ -133,6 +149,12 @@ interface Book {
   /** Open Library author id, e.g. "OL26320A". */
   authorId?: string;
   tKey: string;
+  /**
+   * Other titles the query may name it by: its original title (Open Library
+   * lists "Inkheart" as "Tintenherz") and the matched translated edition's
+   * ("Die Tribute von Panem" for The Hunger Games). Used for relevance only.
+   */
+  alt: string[];
   year?: number;
   work: string;
   coverId?: number;
@@ -143,6 +165,8 @@ interface Book {
   editionCount: number;
   readinglog: number;
   english: boolean;
+  /** Only published in German (shown under its German title). */
+  german: boolean;
   rank: number;
 }
 
@@ -163,15 +187,24 @@ function toBooks(docs: OLDoc[], q: string, author?: string): Book[] {
   const byKey = new Map<string, Book>();
   const derivativeAuthors = new Set(docs.map((d) => authorKey(d.author_name?.[0])).filter((a) => a.length >= 4));
   for (const raw of docs) {
-    // A work in the bundled index is already vetted, under its English title ("O Alquimista" is The Alchemist).
-    const known = bookIndex?.byWork.get(raw.key);
+    // A work in the bundled index is already vetted, under its English title ("O Alquimista" is The Alchemist),
+    // and so is a German-only record titled like its original ("Corpus Delicti" is The Method).
+    const known =
+      bookIndex?.byWork.get(raw.key) ??
+      (germanOnly(raw.language) ? bookIndex?.byOrig.get(`${fuzzyKey(raw.title)}|${authorKey(author ?? raw.author_name?.[0])}`) : undefined);
     const d = known ? { ...raw, title: known.title } : raw;
     const a = author ?? (known ? known.author : d.author_name?.[0]);
     if (!a || !d.title || bogusAuthor(a)) continue;
+    // A book the index lists under its English title isn't German-only, whichever record this is.
+    const german = germanOnly(d.language) && !known?.otk;
     if (!known) {
-      if (JUNK_TITLE.test(d.title) || OMNIBUS.test(d.title) || d.title.includes(' / ') || !foreignOk(d.title, q)) continue;
-      if (d.language?.length && !d.language.includes('eng')) continue;
+      if (JUNK_TITLE.test(d.title) || OMNIBUS.test(d.title) || d.title.includes(' / ')) continue;
+      if (!german && !foreignOk(d.title, q, d.language?.includes('ger'))) continue;
+      if (d.language?.length && !d.language.includes('eng') && !german) continue;
     }
+    const ed = d.editions?.docs?.[0];
+    const translated = ed?.title && ed.language?.length && !ed.language.includes('eng') ? ed.title : undefined;
+    const alt = [known && raw.title, translated].filter((t): t is string => !!t && t !== d.title);
     // Derivatives that name another author ("… by Sarah J. Maas - Book 5").
     const by = norm(d.title).match(/\bby ([a-z0-9 ]+)/);
     if (by && tokens(by[1]).some((t) => t !== authorKey(a) && derivativeAuthors.has(t))) continue;
@@ -182,8 +215,12 @@ function toBooks(docs: OLDoc[], q: string, author?: string): Book[] {
     if (existing) {
       existing.editionCount += d.edition_count ?? 0;
       existing.readinglog += d.readinglog_count ?? 0;
-      if (!existing.coverId) ({ id: existing.coverId, suspect: existing.coverSuspect, alt: existing.altCover } = docCover(d));
+      // An English record's cover goes before a German-only record's (the book is then shown in English).
+      if (!existing.coverId || (existing.german && !german && !indexed(existing.work, key)))
+        ({ id: existing.coverId, suspect: existing.coverSuspect, alt: existing.altCover } = docCover(d));
       existing.english ||= !!d.language?.includes('eng');
+      existing.german &&= german;
+      existing.alt.push(...alt);
       continue;
     }
     const cover = docCover(d);
@@ -195,6 +232,7 @@ function toBooks(docs: OLDoc[], q: string, author?: string): Book[] {
       aKey,
       authorId: d.author_key?.[0],
       tKey: titleKey(coreTitle(d.title)),
+      alt,
       year: d.first_publish_year,
       work: d.key,
       // A book in the bundled index gets the cover chosen there (already the best one).
@@ -204,6 +242,7 @@ function toBooks(docs: OLDoc[], q: string, author?: string): Book[] {
       editionCount: d.edition_count ?? 0,
       readinglog: d.readinglog_count ?? 0,
       english: !!d.language?.includes('eng'),
+      german,
       rank: books.length,
     };
     books.push(b);
@@ -330,25 +369,27 @@ const workEditions = (work: string, urgent = false) =>
     limited(async () => (await fetchJson<{ entries?: OLEdition[] }>(`https://openlibrary.org${work}/editions.json?limit=500`, 10000)).entries ?? [], urgent),
   );
 
-export const isEnglish = (e: OLEdition, tKey: string) => {
+/** An edition in the book's language (see bookLanguage()): tagged so, or untagged with the book's own title. */
+export const inLanguage = (e: OLEdition, tKey: string, lang: 'eng' | 'ger') => {
   const langs = (e.languages ?? []).map((l) => l.key);
-  return langs.includes('/languages/eng') || (!langs.length && !!e.title && titleKey(coreTitle(e.title)).startsWith(tKey));
+  return langs.includes(`/languages/${lang}`) || (!langs.length && !!e.title && titleKey(coreTitle(e.title)).startsWith(tKey));
 };
 export const yearOf = (e: OLEdition) => Number(e.publish_date?.match(/\b(1[5-9]|20)\d\d\b/)?.[0]) || undefined;
 
 /**
  * How suitable an edition's cover is as the default, lower is better:
- * English-tagged, the book's own title (not "The Annotated Hobbit"), and not
+ * tagged with the book's language (English, or German for German-only books), the book's own title (not "The Annotated Hobbit"), and not
  * published within a year of a movie/TV tie-in edition (unmarked tie-in
  * reprints cluster around the release, e.g. Eragon 2006).
  */
 export function editionRanker(eds: OLEdition[], tKey: string) {
+  const lang = `/languages/${bookLanguage(eds)}`;
   const tieYears = eds.filter((e) => !isClean(e) && isTieIn(e)).map(yearOf).filter((y): y is number => !!y);
   return (e: OLEdition) => {
     const y = yearOf(e);
     const nearTie = !!y && tieYears.some((t) => Math.abs(t - y) <= 1);
     const otherTitle = !!e.title && !titleKey(coreTitle(e.title)).startsWith(tKey);
-    const tagged = (e.languages ?? []).some((l) => l.key === '/languages/eng');
+    const tagged = (e.languages ?? []).some((l) => l.key === lang);
     return (otherTitle ? 4 : 0) + (nearTie ? 2 : 0) + (tagged ? 0 : 1);
   };
 }
@@ -391,16 +432,17 @@ const altCovers = new Map<string, number>();
 const rareBooks = new Set<string>();
 const cleanCache = new TTLCache<number | null>(1000 * 60 * 60 * 24, 5000, 'clean-cover');
 
-/** Best clean English edition cover of a work (see editionRanker): not a scan, not a tie-in, preferably ≥ 300px wide. */
+/** Best clean edition cover of a work in its language (see editionRanker): not a scan, not a tie-in, preferably ≥ 300px wide. */
 function cleanCover(work: string, title: string): Promise<number | null> {
   return cleanCache.wrap(work, async () => {
     const tKey = titleKey(coreTitle(title));
     const eds = await workEditions(work);
     const rank = editionRanker(eds, tKey);
+    const lang = bookLanguage(eds);
     const ids = [
       ...new Set(
         eds
-          .filter((e) => isClean(e) && isEnglish(e, tKey) && !(e.title && (JUNK_TITLE.test(e.title) || OMNIBUS.test(e.title))))
+          .filter((e) => isClean(e) && inLanguage(e, tKey, lang) && !(e.title && (JUNK_TITLE.test(e.title) || OMNIBUS.test(e.title))))
           .map((e) => ({ e, r: rank(e) }))
           .sort((a, b) => a.r - b.r)
           .map(({ e }) => e.covers?.find((c) => c > 0))
@@ -462,7 +504,7 @@ async function showPage(results: SearchResult[]): Promise<{ results: SearchResul
 
 /**
  * public/data/books.json, built by scripts/build-book-index.ts from Open
- * Library's data dumps: the most-read English books, each with the best cover
+ * Library's data dumps: the most-read books (English, or only published in German), each with the best cover
  * chosen offline (see the script). Loaded on first use (~1 MB).
  */
 export interface BookIndexFile {
@@ -470,8 +512,11 @@ export interface BookIndexFile {
   /** Date of the dumps it was built from. */
   built: string;
   authors: string[];
-  /** [work id ("OL45883W"), title, author (index into `authors`), first year or 0, cover id, readers, series name (if any)] */
-  books: [string, string, number, number, number, number, string?][];
+  /**
+   * [work id ("OL45883W"), title, author (index into `authors`), first year or 0, cover id, readers,
+   * series name ('' if none), original title when the title shown is its English edition's ("Tintenherz")]
+   */
+  books: [string, string, number, number, number, number, string?, string?][];
 }
 
 interface IndexBook {
@@ -484,6 +529,11 @@ interface IndexBook {
   readers: number;
   tk: string;
   tTok: string[];
+  /** titleKey() and tokens of its original title, when that isn't the one shown ("tintenherz" for Inkheart). */
+  otk?: string;
+  oTok?: string[];
+  /** fuzzyKey() of its original title. */
+  ofk?: string;
   initials: string;
   /** titleKey() of its series' name ("witcher"), if it belongs to one. */
   sk?: string;
@@ -494,6 +544,8 @@ interface BookIndex {
   byWork: Map<string, IndexBook>;
   /** fuzzyKey(title) + "|" + author key -> book (Open Library often has duplicate works). */
   byKey: Map<string, IndexBook>;
+  /** The same for original titles: a German-only record "Corpus Delicti" is the book listed in English as "The Method". */
+  byOrig: Map<string, IndexBook>;
   /** Author key -> books, most read first. */
   byAuthor: Map<string, IndexBook[]>;
 }
@@ -513,20 +565,25 @@ async function readIndexFile(): Promise<BookIndexFile> {
 function loadIndex(): Promise<BookIndex | null> {
   indexP ??= timed('index load', readIndexFile())
     .then((f) => {
-      const books = f.books.map(([w, title, a, year, cover, readers, series]): IndexBook => {
+      const books = f.books.map(([w, title, a, year, cover, readers, series, orig]): IndexBook => {
         const author = f.authors[a];
         const sk = series ? titleKey(series) : undefined;
-        return { work: `/works/${w}`, title, author, aKey: authorKey(author), year: year || undefined, cover, readers, tk: titleKey(title), tTok: tokens(title), initials: initials(title), sk };
+        const o = orig ? { otk: titleKey(orig), oTok: tokens(orig), ofk: fuzzyKey(orig) } : {};
+        return { work: `/works/${w}`, title, author, aKey: authorKey(author), year: year || undefined, cover, readers, tk: titleKey(title), tTok: tokens(title), ...o, initials: initials(title), sk };
       });
       const byWork = new Map(books.map((b) => [b.work, b]));
       const byKey = new Map<string, IndexBook>();
       const byAuthor = new Map<string, IndexBook[]>();
+      const byOrig = new Map<string, IndexBook>();
       for (const b of books) {
         const k = `${fuzzyKey(b.title)}|${b.aKey}`;
         if (!byKey.has(k)) byKey.set(k, b);
+        // Only Latin-script titles and names have a key (others normalise to nothing).
+        const o = b.ofk && b.aKey && `${b.ofk}|${b.aKey}`;
+        if (o && !byOrig.has(o)) byOrig.set(o, b);
         byAuthor.set(b.aKey, [...(byAuthor.get(b.aKey) ?? []), b]);
       }
-      return (bookIndex = { books, byWork, byKey, byAuthor });
+      return (bookIndex = { books, byWork, byKey, byOrig, byAuthor });
     })
     .catch(() => null);
   return indexP;
@@ -573,7 +630,7 @@ async function quick(rawQ: string): Promise<SearchPage | null> {
     const famous = idx.books.filter((b) => b.aKey !== match.aKey && b.tk === qKey && b.readers >= 0.3 * total);
     return { results: [...famous, ...own].slice(0, PAGE_SIZE).map(indexResult), hasMore: false, kind: 'author', label: `Books by ${match.author}` };
   }
-  const queryIsTitle = idx.books.some((b) => b.tk === qKey);
+  const queryIsTitle = idx.books.some((b) => b.tk === qKey || b.otk === qKey);
 
   const last = qTok[qTok.length - 1];
   const has = (tTok: string[], t: string, isLast: boolean) => tTok.includes(t) || (isLast && tTok.some((w) => w.startsWith(t)));
@@ -584,14 +641,15 @@ async function quick(rawQ: string): Promise<SearchPage | null> {
     const titleTok = qTok.filter((t) => !authorTok.includes(t));
     if (!titleTok.length) continue;
     const phrase = titleKey(titleTok.join(' '));
-    const exact = b.tk === phrase;
-    let rel = 0;
-    if (exact) rel = 1;
-    else if ((' ' + b.tk).includes(' ' + phrase)) rel = 0.6; // phrase, the last word possibly half-typed
-    else {
-      const content = titleTok.filter((t) => !STOP.has(t));
-      if (content.length && content.every((t) => has(b.tTok, t, t === last))) rel = 0.3;
-    }
+    const content = titleTok.filter((t) => !STOP.has(t));
+    // Its shown title or its original one ("tintenherz"), whichever matches better.
+    const match = (tk: string, tTok: string[]) => {
+      if (tk === phrase) return 1;
+      if ((' ' + tk).includes(' ' + phrase)) return 0.6; // phrase, the last word possibly half-typed
+      return content.length && content.every((t) => has(tTok, t, t === last)) ? 0.3 : 0;
+    };
+    let rel = Math.max(match(b.tk, b.tTok), b.otk ? match(b.otk, b.oTok!) : 0);
+    const exact = rel === 1;
     // The exact name of a series ("the witcher", "stormlight archive") matches its books like their title would.
     const exactSeries = !exact && b.sk === phrase;
     if (exactSeries) rel = 1;
@@ -626,21 +684,24 @@ function rankTitle(books: Book[], q: string): { ranked: Ranked; series?: Book; e
   const qTok = tokens(q);
   const qKey = titleKey(q);
   // If the whole query is a book title, its words aren't an author name ("Fourth Wing" vs Natasha Wing).
-  const queryIsTitle = books.some((b) => b.tKey === qKey || titleKey(b.title) === qKey);
+  const queryIsTitle = books.some((b) => b.tKey === qKey || [b.title, ...b.alt].some((t) => titleKey(t) === qKey || titleKey(coreTitle(t)) === qKey));
   const scored = books.map((b) => {
     const authorTok = new Set(tokens(b.author));
     const authorMentioned = !queryIsTitle && qTok.includes(b.aKey);
     const qTitleTok = qTok.filter((t) => !(authorMentioned && authorTok.has(t)));
     const qPhrase = titleKey(qTitleTok.join(' '));
-    const tk = titleKey(b.title);
-    const tTok = new Set(tokens(b.title));
     const qContent = qTitleTok.filter((t) => !STOP.has(t));
-    let rel = 0;
-    const exact = !!qPhrase && (tk === qPhrase || b.tKey === qPhrase);
-    if (!qPhrase) rel = authorMentioned ? 0.8 : 0;
-    else if (exact) rel = 1;
-    else if ((' ' + tk + ' ').includes(' ' + qPhrase + ' ')) rel = 0.6;
-    else if (qContent.length && qContent.every((t) => tTok.has(t))) rel = 0.3;
+    // The best match among the titles it goes by (the one shown, its original, the matched translation).
+    const match = (t: string) => {
+      const tk = titleKey(t);
+      if (tk === qPhrase || titleKey(coreTitle(t)) === qPhrase) return 1;
+      if ((' ' + tk + ' ').includes(' ' + qPhrase + ' ')) return 0.6;
+      const tTok = new Set(tokens(t));
+      return qContent.length && qContent.every((w) => tTok.has(w)) ? 0.3 : 0;
+    };
+    const best = qPhrase ? Math.max(b.tKey === qPhrase ? 1 : 0, ...[b.title, ...b.alt].map(match)) : 0;
+    const exact = best === 1;
+    let rel = qPhrase ? best : authorMentioned ? 0.8 : 0;
     const titleHit = rel > 0 || !qPhrase;
     if (authorMentioned) rel += 0.4;
     return { b, rel, titleHit, exact };
@@ -714,8 +775,8 @@ function topBooksBy(authorId: string, authorName: string, limit: number): Promis
 async function fetchTopBooks(authorId: string, authorName: string, limit: number): Promise<Book[]> {
   const url = 'https://openlibrary.org/search.json?' + new URLSearchParams({ author_key: authorId, limit: String(limit), sort: 'readinglog', lang: 'en', fields: OL_FIELDS });
   const data = await olSearch(url, 10000);
-  // Many translated works have no language tag ("Media guerra"): keep known-English or actually-read ones.
-  return toBooks(data.docs, '', authorName).filter((b) => b.english || b.readinglog >= 10);
+  // Many translated works have no language tag ("Media guerra"): keep known-English, German-only or actually-read ones.
+  return toBooks(data.docs, '', authorName).filter((b) => b.english || b.german || b.readinglog >= 10);
 }
 
 const seriesCache = new TTLCache<Book[]>(1000 * 60 * 60);
@@ -735,7 +796,7 @@ function seriesBooks(q: string, lead: Book): Promise<Book[]> {
       lead.authorId ? topBooksBy(lead.authorId, lead.author, 100).catch(() => [] as Book[]) : ([] as Book[]),
     ]);
     const own = data.docs.filter((d) => d.title && authorKey(d.author_name?.[0]) === lead.aKey);
-    const direct = toBooks(own, q, lead.author).filter((b) => b.english || b.readinglog >= 10);
+    const direct = toBooks(own, q, lead.author).filter((b) => b.english || b.german || b.readinglog >= 10);
     const sets = own
       .filter((d) => JUNK_TITLE.test(d.title) || OMNIBUS.test(d.title))
       .map((d) => ' ' + norm(d.title) + ' ')
@@ -771,6 +832,12 @@ async function pickTitleResults(ranked: Ranked, series: Book | undefined, exact:
     strong.push(...extra);
   }
   let books = strong.length ? strong : ranked.map((x) => x.b);
+  // A German-only record of a book its author is read far more widely for in
+  // English (an English book of theirs in the results has 10× the readers) is
+  // that book's German edition filed as a work of its own.
+  const englishReaders = new Map<string, number>();
+  for (const b of books) if (!b.german) englishReaders.set(b.aKey, Math.max(englishReaders.get(b.aKey) ?? 0, b.readinglog));
+  books = books.filter((b) => !b.german || (englishReaders.get(b.aKey) ?? 0) < 10 * Math.max(b.readinglog, 1));
   // A widely read exact match ("The Return of the King") hides other authors'
   // books that hardly anyone reads (namesakes, photo guides, sermons: under 2%
   // of its readers) and, outside a series, books that only contain the title
@@ -1006,17 +1073,36 @@ async function search(rawQ: string, page = 0): Promise<SearchPage> {
 
 const altCache = new TTLCache<CoverOption[]>(1000 * 60 * 60);
 
+const flawCache = new TTLCache<CoverFlaws | null>(1000 * 60 * 60 * 24, 5000, 'cover-flaws', true);
+/** The cover's pixel check (see coverCheck.ts), decoded small in the browser; null if it can't be done. */
+const pixelFlaws = (id: number) =>
+  flawCache.wrap(String(id), async () => {
+    if (typeof createImageBitmap === 'undefined' || typeof OffscreenCanvas === 'undefined') return null;
+    try {
+      const res = await fetch(coverImageUrl(id), { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) return null;
+      const bmp = await createImageBitmap(await res.blob(), { resizeWidth: CHECK_WIDTH, resizeQuality: 'medium' });
+      const ctx = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(bmp, 0, 0);
+      return coverFlaws(ctx.getImageData(0, 0, bmp.width, bmp.height));
+    } catch {
+      return null;
+    }
+  });
+
 /** "Del Rey · 2005": what an edition's cover can be told apart by (Open Library has no per-edition ratings). */
 const editionLabel = (e: OLEdition | undefined) => (e ? [e.publishers?.[0], yearOf(e)].filter(Boolean).join(' · ') || undefined : undefined);
 
 /**
  * At most MAX_ALTERNATIVES covers: Apple Books' cover first (one Apple query
  * by title and author), then the Open Library cover shown in the results,
- * then the best other English edition covers (same order as cleanCover():
+ * then the best other edition covers in the book's language (same order as cleanCover():
  * the book's own title, English-tagged, not near a tie-in; newest first
- * within that). Only cover metadata is fetched (from the tolerant covers
- * host) to skip scans, tiny and non-portrait images, and checking stops as
- * soon as there are enough. A few spares are returned because the browser
+ * within that). Each candidate's metadata (from the tolerant covers host:
+ * skips scans, tiny and non-portrait images) and pixels (pixelFlaws(): framed
+ * photos and title pages go last) are checked in parallel, 8 at a time, and
+ * checking stops as soon as there are enough. A few spares are returned because the browser
  * drops visual duplicates; it shows MAX_ALTERNATIVES.
  */
 async function alternatives(refStr: string): Promise<CoverOption[]> {
@@ -1027,12 +1113,13 @@ async function alternatives(refStr: string): Promise<CoverOption[]> {
     const appleP = ref.ap ? Promise.resolve(ref.ap) : ref.a ? appleCover(ref.t, ref.a).catch(() => undefined) : Promise.resolve(undefined);
     const eds = await workEditions(ref.w!, true).catch(() => [] as OLEdition[]);
     const rank = editionRanker(eds, tKey);
+    const lang = bookLanguage(eds);
     const editionOf = new Map<number, OLEdition>();
     for (const e of eds) for (const c of e.covers ?? []) if (c > 0 && !editionOf.has(c)) editionOf.set(c, e);
     const candidates = [
       ...new Set(
         eds
-          .filter((e) => isClean(e) && isEnglish(e, tKey) && !(e.title && (JUNK_TITLE.test(e.title) || OMNIBUS.test(e.title))))
+          .filter((e) => isClean(e) && inLanguage(e, tKey, lang) && !(e.title && (JUNK_TITLE.test(e.title) || OMNIBUS.test(e.title))))
           .map((e) => ({ id: e.covers?.find((c) => c > 0), r: rank(e), y: yearOf(e) ?? 0 }))
           .sort((a, b) => a.r - b.r || b.y - a.y)
           .map((x) => x.id)
@@ -1042,17 +1129,22 @@ async function alternatives(refStr: string): Promise<CoverOption[]> {
     ];
     const want = MAX_ALTERNATIVES + 1; // spares for the browser's duplicate check
     const picked: number[] = [];
-    for (let i = 0; i < candidates.length && i < 18 && picked.length < want; i += 6) {
-      const batch = candidates.slice(i, i + 6);
-      const metas = await mapLimit(batch, 6, coverMeta);
-      batch.forEach((id, j) => portrait(metas[j], 200) && picked.push(id));
+    // Framed (photos of a copy, bordered scans) and blank covers: only if there aren't enough others.
+    const flawed: number[] = [];
+    for (let i = 0; i < candidates.length && i < 24 && picked.length < want; i += 8) {
+      const batch = candidates.slice(i, i + 8);
+      const res = await mapLimit(batch, 8, async (id) => {
+        const [meta, flaws] = await Promise.all([coverMeta(id), pixelFlaws(id)]);
+        return portrait(meta, 200) ? (cleanPixels(flaws) ? 'ok' : 'flawed') : 'bad';
+      });
+      batch.forEach((id, j) => (res[j] === 'ok' ? picked : res[j] === 'flawed' ? flawed : []).push(id));
     }
-    const ol = (id: number, label?: string): CoverOption => ({ image: olCover(id), thumb: olCover(id, 'M'), label });
+    const ol = (id: number, label?: string): CoverOption => ({ image: olCover(id), thumb: coverImageUrl(id), label });
     const out: CoverOption[] = [];
     const ap = await appleP;
     if (ap) out.push({ image: ap, thumb: appleArt(ap, 300), label: 'Apple Books' });
     if (ref.c) out.push(ol(ref.c, editionLabel(editionOf.get(ref.c))));
-    for (const id of picked.slice(0, want)) out.push(ol(id, editionLabel(editionOf.get(id))));
+    for (const id of [...picked, ...flawed].slice(0, want)) out.push(ol(id, editionLabel(editionOf.get(id))));
     return out;
   });
 }
@@ -1069,7 +1161,7 @@ const SERIES_NO = /[\s,;:#(\-–—.]*(?:\b(?:book|bk|vol|volume|part|no|number|
 const IMPRINT = /\b(classics?|library|editions?|books|press|publishing|paperbacks?|imprint|collection|masterworks|bestsellers?)\b/i;
 
 /**
- * The series a work belongs to, from its English editions' series field: the
+ * The series a work belongs to, from its editions' series field (in the book's language): the
  * name most of them give, minus any volume number. The name must come with a
  * volume number in at least one edition, of any language (publisher lines
  * rarely have one): Skyward's English editions say just "Skyward", its French
@@ -1078,8 +1170,9 @@ const IMPRINT = /\b(classics?|library|editions?|books|press|publishing|paperback
 export function seriesName(eds: OLEdition[], tKey: string): string | undefined {
   const counts = new Map<string, { name: string; n: number }>();
   const numbered = new Set<string>();
+  const lang = bookLanguage(eds);
   for (const e of eds) {
-    const english = isEnglish(e, tKey);
+    const own = inLanguage(e, tKey, lang);
     for (const raw of e.series ?? []) {
       const m = raw.match(SERIES_NO);
       const hasNo = !!m && !!m[0].trim();
@@ -1087,7 +1180,7 @@ export function seriesName(eds: OLEdition[], tKey: string): string | undefined {
       const key = norm(name).replace(/^the /, '');
       if (key.length < 3 || IMPRINT.test(name)) continue;
       if (hasNo) numbered.add(key);
-      if (!english) continue;
+      if (!own) continue;
       const c = counts.get(key) ?? { name, n: 0 };
       c.n++;
       counts.set(key, c);

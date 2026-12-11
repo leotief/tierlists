@@ -5,6 +5,7 @@ Make tier lists of books. No account and no sign-up: your lists are saved in you
 ## How to use it
 
 - **Find books** in the sidebar. Type a title, a series ("the first law"), an author ("tolkien") or a fan abbreviation ("acotar"). You can also pick a genre to browse its most-read books.
+- **German titles work too** ("Tintenherz", "Die Tribute von Panem"). Books that are published in English show up in English. Books only published in German show their German title and cover. Open Library has far fewer German books than English ones, so some are missing or have no cover.
 - **Drag a book onto a tier.** Drag it again to move it within the list, or drag it back onto the sidebar to remove it.
 - **Click a book in the results** to see its cover, the rest of its series and more by the same author. You can drag any of those onto the list too.
 - **Click a book on your list** to choose a different cover or remove it.
