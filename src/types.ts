@@ -20,7 +20,13 @@ export interface Item {
   /** Key of the image blob in the images store. */
   imageId: string;
   /** Where the item came from, used for "other covers". */
-  source?: { provider: string; altRef?: string; url?: string };
+  source?: {
+    provider: string;
+    /** The search result's id (e.g. the book's work), to tell it is already on the list. */
+    id?: string;
+    altRef?: string;
+    url?: string;
+  };
 }
 
 export interface Tier {

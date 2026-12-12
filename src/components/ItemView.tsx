@@ -35,7 +35,7 @@ export const ItemView = forwardRef<HTMLDivElement, Props>(function ItemView(
       {...rest}
     >
       <div className="item-img" style={{ width, height }}>
-        {img && <img src={img.url} alt={item.title} draggable={false} style={{ objectFit: fit }} />}
+        {img && <img src={img.url} alt={item.title} crossOrigin="anonymous" draggable={false} style={{ objectFit: fit }} />}
       </div>
       {settings.showTitles && <div className="item-title">{item.title}</div>}
       {onRemove && (

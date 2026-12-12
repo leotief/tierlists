@@ -28,12 +28,12 @@ import { PRESET_COLORS, newList } from './lib/defaults';
 import { exportPng } from './lib/exportPng';
 import { exportListFile, importListFile } from './lib/file';
 import { uid } from './lib/ids';
-import { showPreview, storeImageBlob, storeImageFromUrl } from './store/images';
+import { showPreview, snapshot, storeImageBlob, storeImageFromUrl, upgradeImage, type ImageEntry } from './store/images';
 import { POOL, containerItems, findContainer } from './store/listReducer';
 import { useLists } from './store/useLists';
 import type { Item, TierListDoc } from './types';
 
-type Active = { type: 'item'; id: string } | { type: 'result'; result: SearchResult } | null;
+type Active = { type: 'item'; id: string } | { type: 'result'; result: SearchResult; preview: ImageEntry | null } | null;
 
 /** Prefer item hits under the pointer; fall back to the container. */
 const collision: CollisionDetection = (args) => {
@@ -49,7 +49,7 @@ export default function App() {
   const { doc, dispatch, lists, ready, switchTo, create, duplicate, remove } = useLists();
   const [active, setActive] = useState<Active>(null);
   /** A dragged search result's placeholder in a tier (shows where it will land). */
-  const [ghost, setGhost] = useState<{ item: Item; result: SearchResult } | null>(null);
+  const [ghost, setGhost] = useState<{ item: Item; result: SearchResult; preview: ImageEntry | null } | null>(null);
   /** Where the placeholder was last put ("container:index"), set at once: drag events can outrun re-renders. */
   const ghostAt = useRef<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
@@ -86,12 +86,13 @@ export default function App() {
 
   if (!doc || !ready) return <div className="loading">Loading…</div>;
 
-  const isAdded = (r: SearchResult) => Object.values(doc.items).some((i) => i.source?.url === r.image);
+  const isAdded = (r: SearchResult) => Object.values(doc.items).some((i) => (i.source?.id ? i.source.id === r.id : i.source?.url === r.image));
 
-  /** A list item for a result, showing the thumbnail the sidebar already shows until the full cover is stored. */
-  const itemFor = (r: SearchResult): Item => {
+  /** A list item for a result, showing the cover the sidebar already shows (`preview`, a copy of its pixels) until it is stored. */
+  const itemFor = (r: SearchResult, preview: ImageEntry | null): Item => {
     const imageId = uid('i_');
-    showPreview(imageId, r.thumb ?? r.image);
+    if (preview) showPreview(imageId, preview.url, preview.width, preview.height);
+    else showPreview(imageId, r.thumb ?? r.image);
     return {
       id: uid('it_'),
       title: r.title,
@@ -99,21 +100,33 @@ export default function App() {
       imageId,
       source: {
         provider: provider.id,
+        id: r.id,
         altRef: r.altRef,
         url: r.image,
       },
     };
   };
 
-  /** Download a placed result's full cover in the background (it replaces the thumbnail). */
-  const download = (item: Item, r: SearchResult) => {
-    pending.current.add(r.image);
-    storeImageFromUrl(r.image, item.imageId)
-      .catch((e) => {
-        dispatch({ type: 'removeItem', id: item.id });
-        notify(`Could not add cover: ${(e as Error).message}`);
-      })
-      .finally(() => pending.current.delete(r.image));
+  /**
+   * Store a placed result's cover: the copy of what the sidebar showed at
+   * once, then, quietly in the background, the full-size cover (it swaps in
+   * once loaded; if it can't be loaded, the sidebar's copy stays).
+   */
+  const addCover = async (item: Item, r: SearchResult, preview: ImageEntry | null) => {
+    pending.current.add(r.id);
+    try {
+      if (preview) {
+        await storeImageBlob(await (await fetch(preview.url)).blob(), item.imageId);
+        if (r.thumb && r.thumb !== r.image) await upgradeImage(item.imageId, r.image, preview.width).catch(() => {});
+      } else {
+        await storeImageFromUrl(r.image, item.imageId);
+      }
+    } catch (e) {
+      dispatch({ type: 'removeItem', id: item.id });
+      notify(`Could not add cover: ${(e as Error).message}`);
+    } finally {
+      pending.current.delete(r.id);
+    }
   };
 
   const addFiles = async (files: File[]) => {
@@ -159,10 +172,11 @@ export default function App() {
   const onDragStart = (e: DragStartEvent) => {
     const data = e.active.data.current as ResultDragData | { type: 'item' } | undefined;
     if (data?.type === 'result') {
-      setActive({ type: 'result', result: data.result });
       const r = data.result;
-      if (isAdded(r) || pending.current.has(r.image)) notify(`“${r.title}” is already on this list`);
-      else setGhost({ item: itemFor(r), result: r });
+      const preview = snapshot(data.img());
+      setActive({ type: 'result', result: r, preview });
+      if (isAdded(r) || pending.current.has(r.id)) notify(`“${r.title}” is already on this list`);
+      else setGhost({ item: itemFor(r, preview), result: r, preview });
     }
     else setActive({ type: 'item', id: String(e.active.id) });
     setDragFromPool(findContainer(doc, String(e.active.id)) === POOL);
@@ -219,7 +233,7 @@ export default function App() {
     setActive(null);
     if (a.data.current?.type === 'result') {
       // The placeholder, where it is now, becomes the added book.
-      if (ghost && ghostAt.current) download(ghost.item, ghost.result);
+      if (ghost && ghostAt.current) addCover(ghost.item, ghost.result, ghost.preview);
       ghostAt.current = null;
       setGhost(null);
       return;
@@ -365,10 +379,10 @@ export default function App() {
             item={{ title: active.result.title, imageId: '' }}
             settings={{
               ...s,
-              aspect: s.aspect === 'original' ? 'book' : s.aspect,
+              aspect: s.aspect === 'original' && !active.preview ? 'book' : s.aspect,
               showTitles: false,
             }}
-            imageOverride={{ url: active.result.thumb ?? active.result.image, width: 2, height: 3 }}
+            imageOverride={active.preview ?? { url: active.result.thumb ?? active.result.image, width: 2, height: 3 }}
             className="overlay"
           />
         )}

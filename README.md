@@ -5,7 +5,7 @@ Make tier lists of books. No account and no sign-up: your lists are saved in you
 ## How to use it
 
 - **Find books** in the sidebar. Type a title, a series ("the first law"), an author ("tolkien") or a fan abbreviation ("acotar"). You can also pick a genre to browse its most-read books.
-- **German titles work too** ("Tintenherz", "Die Tribute von Panem"). Books that are published in English show up in English. Books only published in German show their German title and cover. Open Library has far fewer German books than English ones, so some are missing or have no cover.
+- **German titles work too** ("Tintenherz", "Die Tribute von Panem"). Books that are published in English show up in English. Books only published in German show their German title and cover. If Open Library has nothing for a search, books from Apple Books are shown instead. For those you can't pick another cover or see related books.
 - **Drag a book onto a tier.** Drag it again to move it within the list, or drag it back onto the sidebar to remove it.
 - **Click a book in the results** to see its cover, the rest of its series and more by the same author. You can drag any of those onto the list too.
 - **Click a book on your list** to choose a different cover or remove it.
@@ -20,4 +20,4 @@ Make tier lists of books. No account and no sign-up: your lists are saved in you
 - **Export** saves a list as a `.tierlist.json` file with all its covers included. **Import** opens that file on any device, or shares a list with someone else.
 - **Download image** saves your tier list as a PNG.
 
-Book data and covers come from [Open Library](https://openlibrary.org). Alternative covers also come from Apple Books.
+Book data and covers come from [Open Library](https://openlibrary.org). Alternative covers, and results Open Library doesn't have, come from Apple Books.

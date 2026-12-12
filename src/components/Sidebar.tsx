@@ -1,5 +1,5 @@
 import { useDraggable, useDroppable } from '@dnd-kit/core';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Genre, ProviderClient, RelatedGroup, SearchPage, SearchResult } from '../api/provider';
 import type { TierListDoc } from '../types';
 import { Popover } from './Popover';
@@ -8,6 +8,8 @@ import { UploadPanel } from './UploadPanel';
 export interface ResultDragData {
   type: 'result';
   result: SearchResult;
+  /** The cover as the sidebar shows it (its pixels are copied into the list, no reload). */
+  img: () => HTMLImageElement | null;
 }
 
 interface Props {
@@ -25,9 +27,12 @@ interface Props {
 }
 
 function ResultCard({ result, added, onOpen, bare }: { result: SearchResult; added: boolean; onOpen?: () => void; bare?: boolean }) {
+  const img = useRef<HTMLImageElement>(null);
+  // Unique per card and stable when a better cover replaces the result's image.
+  const dragId = `r:${useId()}`;
   const { setNodeRef, listeners, attributes, isDragging } = useDraggable({
-    id: `r:${result.id}:${result.image}`,
-    data: { type: 'result', result } satisfies ResultDragData,
+    id: dragId,
+    data: { type: 'result', result, img: () => img.current } satisfies ResultDragData,
   });
   const [loaded, setLoaded] = useState(false);
   const [broken, setBroken] = useState(false);
@@ -43,8 +48,10 @@ function ResultCard({ result, added, onOpen, bare }: { result: SearchResult; add
         {...attributes}
       >
         <img
+          ref={img}
           src={result.thumb ?? result.image}
           alt=""
+          crossOrigin="anonymous"
           draggable={false}
           loading="lazy"
           className={loaded ? 'loaded' : ''}
@@ -150,11 +157,30 @@ const applyRefined = (list: SearchResult[], before: SearchResult[], after: Searc
   return list.flatMap((r) => (!page.has(r.id) ? [r] : byId.has(r.id) ? [byId.get(r.id)!] : []));
 };
 
+const sameKey = (r: SearchResult) => `${r.title.toLowerCase()}|${r.subtitle ?? ''}`;
+
 const dedupe = (prev: SearchResult[], next: SearchResult[]) => {
-  const key = (r: SearchResult) => `${r.title.toLowerCase()}|${r.subtitle ?? ''}`;
-  const seen = new Set(prev.map(key));
-  return [...prev, ...next.filter((r) => !seen.has(key(r)))];
+  const seen = new Set([...prev.map(sameKey), ...prev.map((r) => r.id)]);
+  return [...prev, ...next.filter((r) => !seen.has(sameKey(r)) && !seen.has(r.id))];
 };
+
+/**
+ * `next`, with the results of `prev` it lacks put back where they were, so
+ * what is on screen doesn't jump away or vanish when the next search for the
+ * same text arrives (e.g. the full search, which doesn't match a half-typed word).
+ */
+function keepPlaces(prev: SearchResult[], next: SearchResult[]): SearchResult[] {
+  const ids = new Set(next.map((r) => r.id));
+  const keys = new Set(next.map(sameKey));
+  const out = [...next];
+  prev.forEach((r, i) => {
+    if (ids.has(r.id) || keys.has(sameKey(r))) return;
+    ids.add(r.id);
+    keys.add(sameKey(r));
+    out.splice(Math.min(i, out.length), 0, r);
+  });
+  return out;
+}
 
 interface GenreList {
   id: string;
@@ -213,13 +239,26 @@ export function Sidebar({ provider, doc, placeholder, genres, draggingItem, drag
   const local = useMemo(() => (genre && q && loaded ? filterLoaded(loaded.results, q) : null), [genre, q, loaded]);
   /** What the list shows: a genre's (or overall) most popular books, or a search. */
   const view = !q ? 'genre' : 'search';
-  /** Search results for what is typed now; until they arrive, the instant local results. */
+  /** Search results for what is typed now. */
   const live = !loading && resultsQ === q ? results : null;
   const quickPage = instant?.q === q ? instant.page : null;
-  // An empty search result doesn't hide instant matches (e.g. when Open Library returned nothing).
-  const base = live?.length ? live : quickPage?.results.length ? quickPage.results : live;
-  /** Matches among the loaded genre books show at once; the search over all books adds what they miss. */
-  const shown = useMemo(() => (local?.length ? dedupe(local, base ?? []) : base), [local, base]);
+  /** What the search list showed last; results that still match stay where they are. */
+  const prevShown = useRef<SearchResult[]>([]);
+  /**
+   * The search list: the full search's results, with the instant local ones
+   * it lacks and those already on screen that still match the text kept in
+   * their places. Matches among the loaded genre books come first.
+   */
+  const shown = useMemo(() => {
+    if (!q) return [];
+    const quickResults = quickPage?.results ?? [];
+    let list = keepPlaces(quickResults, live ?? []);
+    list = keepPlaces(filterLoaded(prevShown.current, q), list);
+    return local?.length ? dedupe(local, list) : list;
+  }, [q, live, quickPage, local]);
+  useEffect(() => {
+    prevShown.current = shown;
+  }, [shown]);
   const shownLabel = live ? label : quickPage?.label;
   /** A search for what is typed is still to come (waiting for the pause after typing, or running). */
   const searching = loading || (q.length >= 3 && resultsQ !== q);
@@ -245,7 +284,6 @@ export function Sidebar({ provider, doc, placeholder, genres, draggingItem, drag
       setLabel(res.label);
       setHasMore(res.hasMore);
       setPage(0);
-      bodyRef.current?.scrollTo(0, 0);
       res.refined?.then((after) => !ctrl.signal.aborted && setResults((prev) => prev && applyRefined(prev, res.results, after))).catch(() => {});
     } catch (e) {
       if (!ctrl.signal.aborted) {
@@ -275,6 +313,8 @@ export function Sidebar({ provider, doc, placeholder, genres, draggingItem, drag
       setError('');
       return;
     }
+    // Each change of the text starts at the top of the list (arriving results don't move it).
+    if (!stack.length) bodyRef.current?.scrollTo(0, 0);
     let alive = true;
     provider
       .quick(typed)
@@ -392,7 +432,7 @@ export function Sidebar({ provider, doc, placeholder, genres, draggingItem, drag
   const renderResults = (list: SearchResult[] | undefined) => (
     <div className="results">
       {list?.map((r) => (
-        <ResultCard key={r.id + r.image} result={r} added={isAdded(r)} onOpen={() => openBook(r)} />
+        <ResultCard key={r.id} result={r} added={isAdded(r)} onOpen={() => openBook(r)} />
       ))}
     </div>
   );
@@ -534,12 +574,12 @@ export function Sidebar({ provider, doc, placeholder, genres, draggingItem, drag
                 )}
                 {view === 'search' && (
                   <>
-                    {searching && !shown?.length && <div className="status">Searching…</div>}
-                    {error && !searching && !shown?.length && <div className="status error">{error}</div>}
-                    {!searching && shown && !shown.length && <div className="status">No results.</div>}
-                    {shownLabel && !local?.length && !!shown?.length && <div className="list-label">{shownLabel}</div>}
-                    {!shown && !searching && !error && <div className="status hint">Search for a title or author, or pick a genre.</div>}
-                    {renderResults(shown ?? undefined)}
+                    {searching && !shown.length && <div className="status">Searching…</div>}
+                    {error && !searching && !shown.length && <div className="status error">{error}</div>}
+                    {!searching && !error && !shown.length && q.length >= 3 && <div className="status">No results.</div>}
+                    {shownLabel && !local?.length && !!shown.length && <div className="list-label">{shownLabel}</div>}
+                    {!shown.length && !searching && !error && q.length < 3 && <div className="status hint">Search for a title or author, or pick a genre.</div>}
+                    {renderResults(shown)}
                   </>
                 )}
                 {!busy && more && (

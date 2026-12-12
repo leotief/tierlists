@@ -16,6 +16,8 @@
 // - Languages: English books, plus books only published in German (German
 //   title and cover). Books with English editions show in English, also when
 //   searched by their German title ("Tintenherz", "Die Tribute von Panem").
+// - Last resort: if Open Library finds nothing (or fails), one Apple Books
+//   query in the German store; those results keep Apple's covers.
 // - Other covers (at most 5): Apple Books' cover (one Apple query per click;
 //   Apple allows ~20 requests per minute per visitor), the cover shown, then
 //   the best other English edition covers.
@@ -40,7 +42,7 @@ const REFINE_WAIT = 4000;
 // ---------- title cleanup ----------
 
 export const JUNK_TITLE =
-  /\b(box(ed)? ?set|books? [ivx]+\s*[-–—]\s*[ivx]+|complete (series|collection|saga)|collection set|books? \d+\s*[-–—]\s*\d+|\d+ books? (collection|set)|colou?ring book|summary|study guide|supersummary|sparknotes|cliffsnotes|bookcaps|quicklet|shmoop|learning guide|trivia|analysis of|lessons inspired|workbook|amazing facts|reading guide|unofficial|unauthori[sz]ed|quiz book|conversations? on|conversation starters|book guide|photo guide|explains|life and legacy|bundle|cookbook|cocktail book|songbook|calendar|notebook|journal|sampler|excerpt|preview|book analysis|to be announced|untitled|shrink-?wrapped|\d+-book|desk diary|birthday book|audio collection|jigsaw book)\b/i;
+  /\b(box(ed)? ?set|books? [ivx]+\s*[-–—]\s*[ivx]+|complete (series|collection|saga)|collection set|books? \d+\s*[-–—]\s*\d+|\d+ books? (collection|set)|colou?ring book|summary|study guide|supersummary|sparknotes|cliffsnotes|bookcaps|quicklet|shmoop|learning guide|trivia|analysis of|lessons inspired|workbook|amazing facts|reading guide|unofficial|unauthori[sz]ed|quiz book|conversations? on|conversation starters|book guide|photo guide|explains|life and legacy|bundle|cookbook|cocktail book|songbook|calendar|notebook|journal|sampler|excerpt|preview|book analysis|to be announced|untitled|shrink-?wrapped|\d+-book|desk diary|birthday book|audio collection|jigsaw book|lektürehilfe|lektüreschlüssel|zusammenfassung|erläuterungen|lernhilfe|unterrichtsmaterial(ien)?|textanalyse|interpretationshilfe)\b/i;
 const JUNK_AUTHOR = /\b(summary|summaries|bookcaps|trivia|shmoop|supersummary|instant|quicklet|editors of|publishing|press)\b/i;
 /** Omnibus / box sets: "The Mistborn Trilogy", "Six of Crows/Crooked Kingdom". */
 export const OMNIBUS = /[a-z]\s?\/\s?[a-z]|\bbox\b|^(the )?[\w'’ ]+ (trilogy|series|saga|quartet|quintet|duology|omnibus|collection)$|\b(adventure|roleplaying|role-playing|board|card) game\b|\brpg\b/i;
@@ -992,17 +994,19 @@ function genrePage(list: BrowseList, page: number) {
 // ---------- Apple Books covers ----------
 
 interface AppleBook {
+  trackId?: number;
   trackName?: string;
   artistName?: string;
   artworkUrl100?: string;
+  userRatingCount?: number;
 }
 
 const appleCache = new TTLCache<AppleBook[]>(1000 * 60 * 60);
 
-/** One Apple Books (iTunes Search API) query for ebooks. */
-function appleSearch(term: string): Promise<AppleBook[]> {
-  return appleCache.wrap(norm(term), async () => {
-    const params = new URLSearchParams({ term, media: 'ebook', entity: 'ebook', country: 'us', limit: '25' });
+/** One Apple Books (iTunes Search API) query for ebooks, in the US store or another one ("de"). */
+function appleSearch(term: string, country = 'us'): Promise<AppleBook[]> {
+  return appleCache.wrap(`${country}|${norm(term)}`, async () => {
+    const params = new URLSearchParams({ term, media: 'ebook', entity: 'ebook', country, limit: '25' });
     return (await fetchJson<{ results?: AppleBook[] }>('https://itunes.apple.com/search?' + params, 6000)).results ?? [];
   });
 }
@@ -1026,10 +1030,71 @@ async function appleCover(title: string, author: string): Promise<string | undef
   return hit && appleArt(hit.artworkUrl100!, 1000);
 }
 
+/**
+ * Last resort when Open Library finds nothing (or fails): one Apple Books
+ * query in the German store, which sells English ebooks too and has the German
+ * books Open Library lacks. Books with every query word in their title or
+ * author, not junk, one per title and author, most rated first. They have no
+ * Open Library record, so no other covers and no related books.
+ */
+async function appleFallback(q: string): Promise<SearchResult[]> {
+  const qTok = tokens(q).filter((t) => !STOP.has(t));
+  const last = qTok[qTok.length - 1];
+  const seen = new Set<string>();
+  const books = (await appleSearch(q, 'de')).filter((a) => {
+    const keys = appleKeys(a);
+    if (!keys.length || seen.has(keys[0])) return false;
+    seen.add(keys[0]);
+    const aKey = authorKey(a.artistName);
+    // Guides name the book's author in their title ("Tschick von Wolfgang Herrndorf"); a book doesn't.
+    if (aKey && new RegExp(`\\b(by|von) ([a-z]+ )*${aKey}\\b`).test(norm(a.trackName!))) return false;
+    // Papers about a book quote its title ('"Tschick" als Bildungsroman?'); translations are left out as on Open Library.
+    if (/["“”„«»]/.test(a.trackName!) || !foreignOk(a.trackName!, q, true)) return false;
+    const words = tokens(`${a.trackName} ${a.artistName}`);
+    return qTok.every((t) => words.includes(t) || (t === last && words.some((w) => w.startsWith(t))));
+  });
+  // As on Open Library: a widely rated exact match hides books with under a tenth of its ratings that only contain the query.
+  const qKey = titleKey(q);
+  const isExact = (a: AppleBook) => titleKey(displayTitle(a.trackName!)) === qKey;
+  const famous = Math.max(0, ...books.filter(isExact).map((a) => a.userRatingCount ?? 0));
+  return books
+    .filter((a) => famous < 50 || isExact(a) || (a.userRatingCount ?? 0) * 10 >= famous)
+    .sort((a, b) => (b.userRatingCount ?? 0) - (a.userRatingCount ?? 0))
+    .slice(0, MAX_RESULTS)
+    .map((a) => {
+      const title = displayTitle(a.trackName!);
+      const image = appleArt(a.artworkUrl100!, 1000);
+      return { id: `apple:${a.trackId}`, title, subtitle: a.artistName, image, thumb: appleArt(a.artworkUrl100!, 300), altRef: encodeRef({ t: title, a: a.artistName, ap: image }) };
+    });
+}
+
 // ---------- entry point ----------
 
 type Cached = { results: SearchResult[]; hints: Hints; kind: SearchPage['kind']; label?: string; partial?: boolean };
 const searchCache = new TTLCache<Cached>(1000 * 60 * 30, 150, 'search', true);
+
+/** The search on Open Library: an author's books, or the books matching a title or series. */
+async function openLibraryResults(q: string): Promise<Cached> {
+  const authorP = timed('author lookup', detectAuthor(q)).catch(() => null);
+  // The index (for covers) loads alongside Open Library's search.
+  const [title] = await Promise.all([timed('open library search', titleSearch(q)), loadIndex()]);
+  let { ranked, series, exact, books } = title;
+  // The author lookup runs alongside; it gets a little extra time, not a full wait.
+  const author = await within(authorP, 500, 'slow' as const);
+  const authorSlow = author === 'slow';
+  if ((!author || authorSlow) && !ranked.length) {
+    const full = await timed('abbreviation', expandAcronym(q, books));
+    if (full) ({ ranked, series, exact } = await titleSearch(full));
+  }
+  if (author && !authorSlow) {
+    return { ...toResults(await timed('author books', authorBooks(author, q, ranked))), kind: 'author', label: `Books by ${author.name}` };
+  }
+  const until = Date.now() + SERIES_WAIT;
+  warmCovers(ranked.slice(0, MAX_RESULTS + 6).map((x) => x.b));
+  const picked = await pickTitleResults(ranked, series, exact, q, until);
+  const listed = toResults(picked.books.slice(0, MAX_RESULTS));
+  return { ...listed, kind: 'title', partial: picked.partial || authorSlow };
+}
 
 async function search(rawQ: string, page = 0): Promise<SearchPage> {
   const q = rawQ.trim().replace(/\s+/g, ' ');
@@ -1038,25 +1103,15 @@ async function search(rawQ: string, page = 0): Promise<SearchPage> {
   const full = await searchCache.wrap(
     norm(q),
     async (): Promise<Cached> => {
-      const authorP = timed('author lookup', detectAuthor(q)).catch(() => null);
-      // The index (for covers) loads alongside Open Library's search.
-      const [title] = await Promise.all([timed('open library search', titleSearch(q)), loadIndex()]);
-      let { ranked, series, exact, books } = title;
-      // The author lookup runs alongside; it gets a little extra time, not a full wait.
-      const author = await within(authorP, 500, 'slow' as const);
-      const authorSlow = author === 'slow';
-      if ((!author || authorSlow) && !ranked.length) {
-        const full = await timed('abbreviation', expandAcronym(q, books));
-        if (full) ({ ranked, series, exact } = await titleSearch(full));
+      const found = await openLibraryResults(q).catch((err: unknown) => ({ err }));
+      if ('err' in found || !found.results.length) {
+        // Nothing on Open Library, or it failed (down, or refusing this machine for a while): Apple Books.
+        const results = await timed('apple fallback', appleFallback(q)).catch(() => [] as SearchResult[]);
+        // After a failure, kept only briefly (partial): Open Library may answer next time.
+        if (results.length) return { results, hints: { s: [], a: [], r: [] }, kind: 'title', partial: 'err' in found };
+        if ('err' in found) throw found.err;
       }
-      if (author && !authorSlow) {
-        return { ...toResults(await timed('author books', authorBooks(author, q, ranked))), kind: 'author', label: `Books by ${author.name}` };
-      }
-      const until = Date.now() + SERIES_WAIT;
-      warmCovers(ranked.slice(0, MAX_RESULTS + 6).map((x) => x.b));
-      const picked = await pickTitleResults(ranked, series, exact, q, until);
-      const listed = toResults(picked.books.slice(0, MAX_RESULTS));
-      return { ...listed, kind: 'title', partial: picked.partial || authorSlow };
+      return found;
     },
     (r) => (r.partial ? 1000 * 60 : undefined),
   );
